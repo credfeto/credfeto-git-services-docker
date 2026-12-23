@@ -1,0 +1,99 @@
+--- # Deploy SQL Server database package
+# Maintain in repo: funfair-server-template
+name: "Deploy Database"
+description: "Deploys the database dacpac package to a SQL Server instance using sqlpackage"
+inputs:
+  sql-server:
+    description: "SQL Server to connect to"
+    required: true
+  sql-db:
+    description: "Database to deploy to"
+    required: true
+  sql-user:
+    description: "User to connect to the database as"
+    required: true
+  sql-password:
+    description: "Password for SQL_USER"
+    required: true
+
+  # DOTNET TOOLS (empty installs the latest version)
+  # Sort order: alphabetical, ascending, case-insensitive
+  dotnet-tool-microsoft-sqlpackage-version:
+    description: "Version of the microsoft.sqlpackage dotnet tool to install; empty installs the latest"
+    required: false
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+
+    - name: "Dotnet: Test SQL Password"
+      if: inputs.sql-password == ''
+      working-directory: "${{github.workspace}}/src"
+      shell: bash
+      run: |
+        echo "::error::❌ Missing SQL Password!"
+        exit 1
+
+    - name: "Dotnet: Find Dacpac"
+      id: find_dacpac
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const root = path.join(process.env.GITHUB_WORKSPACE, 'src');
+
+          core.info('Looking for dacpac');
+
+          const dacpacs = fs.readdirSync(root, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.dacpac'))
+            .map((entry) => path.join(entry.parentPath, entry.name))
+            .sort();
+
+          if (dacpacs.length === 0) {
+            core.setFailed('❌ DACPAC not found!');
+            return;
+          }
+
+          const dacpac = dacpacs[0];
+          core.info(`Found: ${dacpac}`);
+          core.setOutput('DACPAC', dacpac);
+
+    - name: "Install SQLPackage tool"
+      uses: ./.github/actions/dotnet-tool
+      with:
+        tool-name: "microsoft.sqlpackage"
+        tool-version: "${{inputs.dotnet-tool-microsoft-sqlpackage-version}}"
+
+# yamllint disable rule:line-length
+    - name: "Dotnet: Deploy/Live Server"
+      working-directory: "${{github.workspace}}/src"
+      shell: bash
+      run: |
+        dotnet tool run --allow-roll-forward sqlpackage \
+            /Action:publish \
+            /sf:"$DACPAC_FILE" \
+            /tsn:"$SQL_SERVER" \
+            /tdn:"$SQL_DB" \
+            /tu:"$SQL_USER" \
+            /tp:"$SQL_PASSWORD" \
+            /tec:false \
+            /d:true \
+            /TargetTimeout:"$TIMEOUT" \
+            /p:CommandTimeout="$TIMEOUT" \
+            /p:BackupDatabaseBeforeChanges=False \
+            /p:BlockOnPossibleDataLoss=True \
+            /p:DropObjectsNotInSource=True \
+            "/p:DoNotDropObjectTypes=Aggregates;ApplicationRoles;Assemblies;AssemblyFiles;AsymmetricKeys;BrokerPriorities;Certificates;ColumnEncryptionKeys;ColumnMasterKeys;Contracts;DatabaseOptions;DatabaseRoles;Filegroups;Files;FileTables;RoleMembership;Rules;Users;Credentials;CryptographicProviders;DatabaseAuditSpecifications;DatabaseEncryptionKeys;DatabaseScopedCredentials;Endpoints;LinkedServerLogins;LinkedServers;Logins;MasterKeys;Routes;ServerAuditSpecifications;ServerRoleMembership;ServerRoles;ServerTriggers" \
+            /p:IncludeCompositeObjects=True
+      env:
+        DACPAC_FILE: "${{steps.find_dacpac.outputs.DACPAC}}"
+        SQL_SERVER: "${{inputs.sql-server}}"
+        SQL_DB: "${{inputs.sql-db}}"
+        SQL_USER: "${{inputs.sql-user}}"
+        SQL_PASSWORD: "${{inputs.sql-password}}"
+        TIMEOUT: "720"
+        TMP: "${{runner.temp}}"
+# yamllint enable rule:line-length

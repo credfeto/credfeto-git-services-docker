@@ -1,0 +1,275 @@
+--- # Build and deploy packages
+# Maintain in repo: funfair-server-template
+name: "Build using NPM"
+description: "Builds using NPM"
+inputs:
+  # NPM
+  npm-content-package-wallet-password:
+    description: "Password to unlock /Wallet.json"
+    required: false
+  npm-package-store-signing-wallet:
+    description: "Store signing wallet.json"
+    required: false
+  npm-package-store-signing-wallet-password:
+    description: "Password to unlock NPM_PACKAGE_STORE_SIGNING_WALLET"
+    required: false
+  npm-signing:
+    description: "Whether produce a signed package"
+    required: false
+  npm-registry:
+    description: "The NPM Registry to use"
+    required: false
+  npm-cache-cert:
+    description: "The NPM Registry cert"
+    required: false
+
+  # General
+  build-version:
+    description: "Build version"
+    required: true
+
+  # DEPLOYMENT
+  project-to-publish:
+    description: "Package (root) to deploy"
+    required: false
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+    - name: "Check node file"
+      id: node_files
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        NVMRC_HASH: "${{hashFiles('.nvmrc')}}"
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const nvmrc = path.join(process.env.GITHUB_WORKSPACE, '.nvmrc');
+          const isFile = (file) => {
+            try {
+              return fs.statSync(file).isFile();
+            } catch {
+              return false;
+            }
+          };
+          const exists = isFile(nvmrc) && process.env.NVMRC_HASH !== '';
+
+          core.setOutput('NVMRC_EXIST', exists ? 'true' : 'false');
+
+    # The registry comes only from the npm cache and is applied only on a self-hosted runner. A certificate is used only
+    # with a registry, so it never replaces npm's trust store for the public registry.
+    - name: "NPM: Install Node and configure npm"
+      uses: ./.github/actions/npm-install
+      with:
+        check-latest: "${{steps.node_files.outputs.NVMRC_EXIST != 'true'}}"
+        node-version: "22"
+        node-version-file: "${{steps.node_files.outputs.NVMRC_EXIST == 'true' && '.nvmrc' || ''}}"
+        npm-cache-cert: "${{inputs.npm-cache-cert}}"
+        npm-registry: "${{inputs.npm-registry}}"
+
+    ####################################################################################################################
+    # DO NOT USE NPM CACHE...  As it is SLOWER than pulling the packages down npm!
+    ####################################################################################################################
+    #    - name: "Get npm cache directory"
+    #      id: npm-cache-dir
+    #      shell: bash
+    #      run: echo "dir=$(npm config get cache)" >> ${GITHUB_OUTPUT}
+    #
+    #    - name: "Restore npm cache"
+    #      uses: actions/cache@v5.0.5
+    #      id: npm-cache # use this to check for `cache-hit` ==> if: steps.npm-cache.outputs.cache-hit != 'true'
+    #      with:
+    #        path: ${{steps.npm-cache-dir.outputs.dir}}
+    #        key: ${{runner.os}}-node-${{hashFiles('**/package-lock.json')}}
+    #        restore-keys: |
+    #          ${{runner.os}}-node-
+    ####################################################################################################################
+
+    - name: "Npm: Detect package-lock location"
+      id: build_context
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const workspace = process.env.GITHUB_WORKSPACE;
+          const isFile = (file) => {
+            try {
+              return fs.statSync(file).isFile();
+            } catch {
+              return false;
+            }
+          };
+
+          // Sort order: search order (workspace root before src)
+          const candidates = [workspace, path.join(workspace, 'src')];
+          const workDir = candidates.find((dir) => isFile(path.join(dir, 'package-lock.json')));
+          if (!workDir) {
+            const logWorkspace = workspace.replace(/[\r\n]/g, ' ');
+            core.setFailed(`❌ No package-lock.json found in ${logWorkspace} or ${logWorkspace}/src`);
+            return;
+          }
+
+          core.setOutput('WORK_DIR', workDir);
+
+    - name: "NPM: Show Config"
+      working-directory: "${{steps.build_context.outputs.WORK_DIR}}"
+      shell: bash
+      run: |
+        echo "NPM_REGISTRY: ${NPM_REGISTRY//[$'\r\n']/ }"
+        echo "NPM_CACHE_CERT: ${NPM_CACHE_CERT//[$'\r\n']/ }"
+      env:
+        NPM_REGISTRY: "${{inputs.npm-registry}}"
+        NPM_CACHE_CERT: "${{inputs.npm-cache-cert}}"
+
+    # npm-install sets the same retries only on a self-hosted runner with a registry, but the build always uses them, with quiet
+    # logs, whatever the runner and registry.
+    - name: "Npm: Config"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          // Sort order: order the settings were previously written in
+          const settings = [
+            ['NPM_CONFIG_LOGLEVEL', 'error'],
+            ['NPM_CONFIG_FETCH_RETRIES', '3'],
+            ['NPM_CONFIG_FETCH_RETRY_MINTIMEOUT', '15000'],
+            ['NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT', '90000'],
+          ];
+          for (const [name, value] of settings) {
+            core.exportVariable(name, value);
+          }
+
+    - name: "Npm: Clear node modules"
+      shell: bash
+      run: rm -rf "$GITHUB_WORKSPACE/node_modules"
+
+# Note that NPM will gladly tell you to add --use-system-ca to use the certs in the system store
+# but it doesn't actually work...  So instead npm-install points NPM_CONFIG_CAFILE at the cert
+# --use-system-ca is a deprecated setting!
+    - name: "NPM: Install dependencies"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        NPM_REGISTRY: "${{inputs.npm-registry}}"
+        WORK_DIR: "${{steps.build_context.outputs.WORK_DIR}}"
+      with:
+        script: |
+          const { execFileSync } = require('node:child_process');
+
+          const registry = process.env.NPM_REGISTRY;
+
+          // Sort order: npm ci argument order
+          const args = [
+            'ci',
+            '--ignore-scripts',
+            '--no-fund',
+            '--no-audit',
+            '--no-progress',
+            ...(registry !== '' ? ['--prefer-offline'] : []),
+          ];
+
+          try {
+            execFileSync('npm', args, { cwd: process.env.WORK_DIR, stdio: 'inherit' });
+          } catch (error) {
+            // error.message echoes the command line, so report only the exit code.
+            // A kill leaves error.status null, so the signal is reported instead; a process that could not be started
+            // at all (ENOENT, EACCES) has neither, so its error code is reported
+            let outcome;
+            if (error.signal) {
+              outcome = `was stopped by signal ${error.signal}`;
+            } else if (error.status != null) {
+              outcome = `failed with exit code ${error.status}`;
+            } else {
+              outcome = `could not be started (${error.code})`;
+            }
+            core.setFailed(`❌ npm ci ${outcome}`);
+          }
+
+    - name: "NPM: Build"
+      working-directory: "${{steps.build_context.outputs.WORK_DIR}}"
+      shell: bash
+      run: npm run build
+
+    - name: "NPM: Show Package Settings"
+      shell: bash
+      run: |
+        echo "SIGNING: ${NPM_SIGNING//[$'\r\n']/ }"
+        echo "PROJECT_TO_PUBLISH: ${PROJECT_TO_PUBLISH//[$'\r\n']/ }"
+      env:
+        NPM_SIGNING: "${{inputs.npm-signing}}"
+        PROJECT_TO_PUBLISH: "${{inputs.project-to-publish}}"
+
+    - name: "NPM: Build Package"
+      if: |
+        inputs.npm-signing == 'true' &&
+        inputs.project-to-publish != ''
+      uses: ./.github/actions/dotnet-tool-run
+      with:
+        working-directory: "${{github.workspace}}"
+        tool-name: "buildcontentpackage"
+        tool-arguments: |
+          build
+          --source-path
+          ${{github.workspace}}/src/dist
+          --target-path
+          ${{github.workspace}}/dist
+          --version
+          ${{inputs.build-version}}
+          --wallet
+          ${{github.workspace}}/Wallet.json
+          --wallet-password
+          ${{inputs.npm-content-package-wallet-password}}
+
+    - name: "NPM: Check Package"
+      if: |
+        inputs.npm-signing == 'true' &&
+        inputs.project-to-publish != ''
+      shell: bash
+      run: |
+          ls -la "$GITHUB_WORKSPACE"
+          echo "-----------------------"
+          ls "$GITHUB_WORKSPACE/dist/$PROJECT_TO_PUBLISH-$BUILD_VERSION.nupkg"
+      env:
+        PROJECT_TO_PUBLISH: "${{inputs.project-to-publish}}"
+        BUILD_VERSION: "${{inputs.build-version}}"
+
+    - name: "NPM: Create Store Signing Wallet"
+      id: store-signing-wallet
+      if: |
+          inputs.npm-signing == 'true' &&
+          inputs.project-to-publish != ''
+      uses: ./.github/actions/save-secret-as-file
+      with:
+        secret: "${{inputs.npm-package-store-signing-wallet}}"
+
+    - name: "NPM: Store Sign Package"
+      if: |
+        inputs.npm-signing == 'true' &&
+        inputs.project-to-publish != ''
+      uses: ./.github/actions/dotnet-tool-run
+      with:
+        working-directory: "${{github.workspace}}"
+        tool-name: "signcontentpackage"
+        tool-arguments: |
+          sign
+          --package
+          ${{github.workspace}}/dist/${{inputs.project-to-publish}}-${{inputs.build-version}}.nupkg
+          --wallet
+          ${{steps.store-signing-wallet.outputs.file}}
+          --wallet-password
+          ${{inputs.npm-package-store-signing-wallet-password}}
+          --warnings-as-error
+
+    - name: "NPM: Clean Up Store Signing Wallet"
+      if: |
+          always() &&
+          inputs.npm-signing == 'true' &&
+          inputs.project-to-publish != ''
+      shell: bash
+      run: |
+        rm -f "${FILE}"
+      env:
+        FILE: "${{steps.store-signing-wallet.outputs.file}}"

@@ -1,0 +1,69 @@
+--- # Dotnet Build Check
+# Maintain in repo: funfair-server-template
+name: "Dotnet Build Check"
+description: "Dotnet Build Check"
+inputs:
+  # GENERAL
+  pre-release-build:
+    description: "Whether pre-release NuGet packages are allowed"
+    required: true
+
+  # DOTNET TOOLS (empty installs the latest version)
+  # Sort order: alphabetical, ascending, case-insensitive
+  dotnet-tool-funfair-buildcheck-version:
+    description: "Version of the FunFair.BuildCheck dotnet tool to install; empty installs the latest"
+    required: false
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+    - name: "Install Dotnet Build Check tool"
+      uses: ./.github/actions/dotnet-tool
+      with:
+        tool-name: "FunFair.BuildCheck"
+        tool-version: "${{inputs.dotnet-tool-funfair-buildcheck-version}}"
+
+    - name: "Dotnet: Find Solution"
+      id: find_solution
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const root = path.join(process.env.GITHUB_WORKSPACE, 'src');
+
+          core.info('Looking for solution');
+
+          const files = fs.readdirSync(root, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => `./${path.relative(root, path.join(entry.parentPath, entry.name))}`)
+            .sort();
+
+          const withExtension = (extension) => files.find((file) => file.toLowerCase().endsWith(extension));
+
+          // A .sln is preferred over a .slnx when a repository has both.
+          const solution = withExtension('.sln') || withExtension('.slnx') || '';
+
+          core.info(`Found: ${solution}`);
+          core.setOutput('SOLUTION', solution);
+
+    - name: "Dotnet: No solution found"
+      if: steps.find_solution.outputs.SOLUTION == ''
+      shell: bash
+      run: echo "::warning::⚠️ No .sln or .slnx file found under src - skipping build check"
+
+    - name: "Dotnet: Run build check"
+      if: steps.find_solution.outputs.SOLUTION != ''
+      uses: ./.github/actions/dotnet-tool-run
+      with:
+        working-directory: "${{github.workspace}}/src"
+        tool-name: "buildcheck"
+        tool-arguments: |
+          -Solution
+          ${{steps.find_solution.outputs.SOLUTION}}
+          -WarningAsErrors
+          true
+          -PreReleaseBuild
+          ${{inputs.pre-release-build}}

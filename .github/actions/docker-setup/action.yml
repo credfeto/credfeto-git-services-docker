@@ -1,0 +1,65 @@
+--- # Setup Docker
+# Maintain in repo: funfair-server-template
+name: "Setup Docker"
+description: "Setup docker"
+inputs:
+  aws-access-key-id:
+    description: "AWS Access key"
+    required: true
+  aws-secret-access-key:
+    description: "AWS Secret key"
+    required: true
+  aws-region:
+    description: "AWS region"
+    required: true
+  docker-container-registry:
+    description: "AWS Elastic Container Registry"
+    required: true
+  docker-username:
+    description: "Docker username"
+    required: true
+  docker-access-token:
+    description: "Docker access token"
+    required: true
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+    - name: "Set up Docker Buildx"
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: "Configure AWS Credentials"
+      if: inputs.aws-access-key-id != ''
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        aws-access-key-id: "${{inputs.aws-access-key-id}}"
+        aws-secret-access-key: "${{inputs.aws-secret-access-key}}"
+        aws-region: "${{inputs.aws-region}}"
+
+    - name: "Docker: Login to Docker Hub"
+      if: inputs.docker-access-token != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        username: "${{inputs.docker-username}}"
+        password: "${{inputs.docker-access-token}}"
+        ecr: false
+
+    - name: "Docker: Login to AWS ECR"
+      if: inputs.aws-access-key-id != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: "${{inputs.docker-container-registry}}"
+        ecr: true
+
+    - name: "Docker: Login to GitHub Container Registry"
+      # A pull request from a fork only has a read-only token; pulling public images needs no
+      # login, so a failed login must not fail its build.
+      continue-on-error: >-
+        ${{github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name != github.repository}}
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: "ghcr.io"
+        username: "${{github.actor}}"
+        password: "${{github.token}}"

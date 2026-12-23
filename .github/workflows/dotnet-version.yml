@@ -1,0 +1,149 @@
+---  # Create a new branch for the latest (released) dotnet version if there's an update
+# Maintain in repo: funfair-server-template
+name: "Repo: Update Dotnet Version to latest released version"
+on:
+  push:
+    branches:
+      - "main"
+    # Sort order: this workflow first, then actions alphabetical, ascending, case-insensitive
+    paths:
+      - ".github/workflows/dotnet-version.yml"
+      - ".github/actions/commit/**"
+      - ".github/actions/dotnet-install/**"
+      - ".github/actions/dotnet-sdk-version/**"
+      - ".github/actions/nuget/**"
+  schedule:
+    - cron: "0 1 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{github.workflow}}-${{github.ref}}"
+  cancel-in-progress: false
+
+jobs:
+  repo-info:
+    runs-on: &maintenance-runner >-
+      ${{startsWith(vars.MAINTENANCE_ENVIRONMENT, '[')
+      && fromJSON(vars.MAINTENANCE_ENVIRONMENT)
+      || vars.MAINTENANCE_ENVIRONMENT
+      || 'ubuntu-latest'}}
+
+    permissions:
+      contents: read
+
+    outputs:
+      is_template: "${{steps.visibility.outputs.is-template}}"
+
+    # Sort order: execution order
+    steps:
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+          } >> "$GITHUB_ENV"
+
+      - name: "Checkout Source"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "Check repo visibility"
+        id: visibility
+        uses: ./.github/actions/check-repo-visibility
+
+  bump-dotnet-sdk-version:
+    needs: [repo-info]
+    if: needs.repo-info.outputs.is_template == 'true'
+    runs-on: *maintenance-runner
+
+    permissions:
+      contents: write
+
+    # Sort order: execution order
+    steps:
+      - name: "Check Required Secrets"
+        shell: bash
+        run: |
+          if [ -z "${SOURCE_PUSH_TOKEN}" ]; then
+            echo "::error::❌ SOURCE_PUSH_TOKEN is required but not set"
+            exit 1
+          fi
+        env:
+          SOURCE_PUSH_TOKEN: "${{secrets.SOURCE_PUSH_TOKEN}}"
+
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+          } >> "$GITHUB_ENV"
+
+      - name: "Checkout Source"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 0
+          token: "${{secrets.SOURCE_PUSH_TOKEN}}"
+          persist-credentials: true
+
+      - name: "Install dotnet"
+        uses: ./.github/actions/dotnet-install
+        with:
+          github-token: "${{secrets.SOURCE_PUSH_TOKEN}}"
+          nuget-public-restore-feed-cache: "${{vars.NUGET_BAGET_CACHE}}"
+          nuget-public-restore-feed: "${{vars.NUGET_PUBLIC_RESTORE_FEED || 'https://api.nuget.org/v3/index.json'}}"
+          nuget-additional-restore-feed-release-cache: ""
+          nuget-additional-restore-feed-prerelease-cache: ""
+          nuget-additional-restore-feed-release: ""
+          nuget-additional-restore-feed-prerelease: ""
+
+      - name: "Get latest available dotnet version and compare with current"
+        id: latest-dotnet-version
+        uses: ./.github/actions/dotnet-sdk-version
+
+      - name: "Update global.json"
+        if: steps.latest-dotnet-version.outputs.NEW_VERSION == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LATEST_RELEASE_VERSION: "${{steps.latest-dotnet-version.outputs.LATEST_RELEASE_VERSION}}"
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const globalJsonPath = path.join(process.env.GITHUB_WORKSPACE, 'src', 'global.json');
+            const globalJson = JSON.parse(fs.readFileSync(globalJsonPath, 'utf8'));
+            globalJson.sdk.version = process.env.LATEST_RELEASE_VERSION;
+            fs.writeFileSync(globalJsonPath, `${JSON.stringify(globalJson, null, 2)}\n`);
+            core.info(`✅ Updated global.json to version ${process.env.LATEST_RELEASE_VERSION}`);
+
+      - name: "Commit changes to new branch"
+        if: steps.latest-dotnet-version.outputs.NEW_VERSION == 'true'
+        uses: ./.github/actions/commit
+        with:
+          commit-message: "SDK - Update DotNet SDK to ${{steps.latest-dotnet-version.outputs.LATEST_RELEASE_VERSION}}"
+          branch: "depends/dotnet/${{steps.latest-dotnet-version.outputs.LATEST_RELEASE_VERSION}}"
+          file-pattern: "src/global.json"
+          user-name: "fun-version[bot]"
+          user-email: "credfeto@users.noreply.github.com"
+          skip-dirty-check: "false"
+          create-branch: "true"

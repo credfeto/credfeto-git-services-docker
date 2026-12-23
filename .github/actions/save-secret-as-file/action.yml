@@ -1,0 +1,40 @@
+--- # Save a secret to file
+# Maintain in repo: funfair-server-template
+name: "Save Secret To File"
+description: "Saves a secret to a file"
+inputs:
+  secret:
+    description: "Secret value to write"
+    required: true
+outputs:
+  file:
+    description: "The file the secret was written to"
+    value: "${{steps.generate-filename.outputs.file}}"
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+    - name: "Generate temporary filename"
+      id: generate-filename
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const crypto = require('node:crypto');
+          const path = require('node:path');
+
+          const name = crypto.randomBytes(40).toString('base64url');
+
+          core.setOutput('file', path.join(process.env.RUNNER_TEMP, `${name}.tmp`));
+
+    - name: "Write secret to file"
+      id: write-file
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        FILE: "${{steps.generate-filename.outputs.file}}"
+        VALUE: "${{inputs.secret}}"
+      with:
+        script: |
+          const fs = require('node:fs');
+
+          fs.writeFileSync(process.env.FILE, process.env.VALUE);

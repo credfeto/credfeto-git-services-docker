@@ -1,0 +1,433 @@
+--- # Build: pre-release package build and publish
+# Maintain in repo: funfair-server-template
+name: "Build: Pre-Release"
+
+on:
+  push:
+    branches-ignore:
+      - "release/*"
+      - "hotfix/*"
+  # In-repo pull requests already build on push (apart from release/* and hotfix/* branches, which
+  # build only on ready_for_review), so opened/reopened/synchronize only build pull requests from
+  # forks; ready_for_review still builds every pull request.
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches:
+      - main
+
+# Don't cancel anything in progress.
+# An in-repo pull request run that does not build gets its own group, so it never replaces a
+# pending ready_for_review build of the same pull request.
+concurrency:
+  group: >-
+    ${{github.workflow}}-${{github.ref}}-pre-release${{
+    github.event_name == 'pull_request'
+    && github.event.action != 'ready_for_review'
+    && github.event.pull_request.head.repo.full_name == github.repository
+    && format('-skip-{0}', github.run_id)
+    || ''}}
+  cancel-in-progress: false
+
+# Read-only by default: the write scopes are granted only to the publishing job below.
+permissions:
+  contents: read
+
+jobs:
+  # Defines the single build version that every later job uses. It runs for every event, so the
+  # build job never chooses between version sources itself.
+  # Only a trusted run allocates a build number from the tag sequence: a pull request from a fork
+  # cannot (its token is read-only), a Dependabot build never needs one (it never publishes), and
+  # an in-repo pull request run that does not build has nothing to number. Every step that uses a
+  # secret or allocates runs only when IS_FORK_PR, IS_DEPENDABOT and SKIP_BUILD are all 'false', so
+  # a flag that evaluates to anything else skips them. A Dependabot build is a dependabot/ branch
+  # (github.ref on push, github.head_ref on a pull request) or the dependabot[bot] actor, so a push
+  # to its branch by anyone else never allocates, publishes or deploys.
+  define-build-version:
+
+    # A fork pull request, a Dependabot build and an in-repo pull request run that does not build
+    # only format a local version, so they use ubuntu-latest. Keeping a fork pull request off the
+    # configured runner is best effort, not an enforced boundary (see build-pre-release).
+    runs-on: >-
+      ${{(github.event_name != 'pull_request'
+      || (github.event.action == 'ready_for_review'
+      && github.event.pull_request.head.repo.full_name == github.repository))
+      && !startsWith(github.ref, 'refs/heads/dependabot/')
+      && !startsWith(github.head_ref, 'dependabot/')
+      && github.actor != 'dependabot[bot]'
+      && (startsWith(vars.PRE_RELEASE_BUILD_ENVIRONMENT, '[')
+      && fromJSON(vars.PRE_RELEASE_BUILD_ENVIRONMENT)
+      || vars.PRE_RELEASE_BUILD_ENVIRONMENT
+      || 'ubuntu-latest')
+      || 'ubuntu-latest'}}
+
+    # No concurrency group: the number of builds allocating at once is unbounded, and a group cancels every
+    # pending job beyond one. Creating the tag ref is atomic, so the buildversion tool retries lost races
+    # until its time limit instead; do not reintroduce a concurrency group here.
+    # Expressions have no arithmetic, so the job limit steps up to stay above the allocation limit plus time for
+    # checkout and tool installation.
+    timeout-minutes: >-
+      ${{fromJSON(vars.BUILD_NUMBER_ALLOCATION_TIMEOUT_SECONDS || '900') <= 2700 && 60 || 360}}
+
+    outputs:
+      build-version: "${{steps.build-version.outputs.build-version}}"
+
+    env:
+      IS_FORK_PR: >-
+        ${{github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name != github.repository}}
+      # Must match the Dependabot test in NO_PUBLISH in build-pre-release.
+      IS_DEPENDABOT: >-
+        ${{startsWith(github.ref, 'refs/heads/dependabot/')
+        || startsWith(github.head_ref, 'dependabot/')
+        || github.actor == 'dependabot[bot]'}}
+      # Must match SKIP_BUILD in build-pre-release.
+      SKIP_BUILD: >-
+        ${{github.event_name == 'pull_request'
+        && github.event.action != 'ready_for_review'
+        && github.event.pull_request.head.repo.full_name == github.repository}}
+      # Nuget caching
+      USE_NUGET_CACHE: "${{vars.USE_NUGET_CACHE}}"
+      NUGET_BAGET_CACHE: ""
+      PRERELEASE_BAGET_CACHE: ""
+      RELEASE_BAGET_CACHE: ""
+
+    # Sort order: execution order
+    steps:
+      # Every later step in this job that uses a secret or allocates reuses this condition through the *trusted-run
+      # alias, so the trust test is written once. "Initialise Workspace" spells it out because it adds a runner test.
+      - name: "Check Required Secrets"
+        if: &trusted-run env.IS_FORK_PR == 'false' && env.IS_DEPENDABOT == 'false' && env.SKIP_BUILD == 'false'
+        shell: bash
+        run: |
+          if [ -z "$SOURCE_PUSH_TOKEN" ]; then
+            echo "::error::❌ SOURCE_PUSH_TOKEN is required but not set"
+            exit 1
+          fi
+        env:
+          SOURCE_PUSH_TOKEN: "${{secrets.SOURCE_PUSH_TOKEN}}"
+
+      - name: "Initialise Workspace"
+        if: >-
+          runner.environment == 'self-hosted'
+          && env.IS_FORK_PR == 'false' && env.IS_DEPENDABOT == 'false' && env.SKIP_BUILD == 'false'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        if: *trusted-run
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+            echo "TEMP=$RUNNER_TEMP"
+            echo "TMP=$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+
+      - name: "Checkout Source"
+        if: *trusted-run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "${{github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref}}"
+          clean: true
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: "Setup Build Cache"
+        if: *trusted-run
+        uses: ./.github/actions/setup-build-cache
+        with:
+          use-nuget-cache: "${{vars.USE_NUGET_CACHE}}"
+          nuget-baget-cache: "${{vars.NUGET_BAGET_CACHE}}"
+          prerelease-baget-cache: "${{vars.PRERELEASE_BAGET_CACHE}}"
+          release-baget-cache: "${{vars.RELEASE_BAGET_CACHE}}"
+          npm-cache: "${{vars.NPM_CACHE}}"
+
+      - name: "Install Build tools"
+        if: *trusted-run
+        uses: ./.github/actions/build-tools
+        with:
+          github-token: "${{secrets.SOURCE_PUSH_TOKEN}}"
+          nuget-public-restore-feed-cache: "${{env.NUGET_BAGET_CACHE}}"
+          nuget-public-restore-feed: "${{vars.NUGET_PUBLIC_RESTORE_FEED || 'https://api.nuget.org/v3/index.json'}}"
+          nuget-additional-restore-feed-release-cache: "${{env.RELEASE_BAGET_CACHE}}"
+          nuget-additional-restore-feed-release: "${{vars.NUGET_ADDITIONAL_RESTORE_FEED_RELEASE}}"
+          nuget-additional-restore-feed-prerelease-cache: "${{env.PRERELEASE_BAGET_CACHE}}"
+          nuget-additional-restore-feed-prerelease: "${{vars.NUGET_ADDITIONAL_RESTORE_FEED_PRERELEASE}}"
+          dotnet-tool-funfair-buildversion-version: "${{vars.DOTNET_TOOL_FUNFAIR_BUILDVERSION_VERSION}}"
+
+      - name: "Get Unique Build Number"
+        if: *trusted-run
+        uses: ./.github/actions/build-version
+        with:
+          github-token: "${{secrets.SOURCE_PUSH_TOKEN}}"
+          allocation-timeout-seconds: "${{vars.BUILD_NUMBER_ALLOCATION_TIMEOUT_SECONDS || '900'}}"
+
+      # The only step that sets the job output. A fork pull request (including one from a
+      # dependabot/ branch) and an in-repo pull request run that does not build take the pull
+      # request version, a Dependabot build takes the Dependabot version, and a trusted run takes
+      # the allocated number, which the build-version action has already checked and exported as
+      # BUILD_VERSION. The local versions are formatted from numbers only. A run whose flags
+      # evaluate to anything else allocated nothing, so the output is empty and build-pre-release's
+      # "Check Build Version Defined" fails.
+      - name: "Export Build Version"
+        id: build-version
+        shell: bash
+        run: |
+          echo "build-version=$DEFINED_BUILD_VERSION" >> "$GITHUB_OUTPUT"
+        env:
+          DEFINED_BUILD_VERSION: >-
+            ${{(env.IS_FORK_PR == 'true' || env.SKIP_BUILD == 'true')
+            && format('0.0.0-pr{0}.{1}', github.event.pull_request.number, github.run_number)
+            || env.IS_DEPENDABOT == 'true'
+            && format('0.0.0-dependabot.{0}', github.run_number)
+            || env.BUILD_VERSION}}
+
+  # @@required: merge
+  build-pre-release:
+
+    # An in-repo pull request run (opened/reopened/synchronize) does not build: the push run
+    # builds the same commit, except for release/* and hotfix/* head branches, which the push
+    # trigger ignores and which build only when marked ready for review. It runs with every build
+    # step skipped, not as a skipped job, because GitHub does not evaluate the name of a skipped
+    # job; the distinct name stops that no-op success satisfying the required build-pre-release check.
+    name: >-
+      ${{github.event_name == 'pull_request'
+      && github.event.action != 'ready_for_review'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && ((startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))
+      && 'build-pre-release (builds when ready for review)'
+      || 'build-pre-release (built by push)')
+      || 'build-pre-release'}}
+
+    needs: [define-build-version]
+
+    # define-build-version runs for every event, so it is never skipped. A failed or cancelled
+    # define-build-version still runs this job, so that it fails the required check instead of
+    # skipping it. This relies on cancelled() being true only for a cancelled workflow run, not for
+    # a cancelled define-build-version job alone, which GitHub implies but does not document.
+    if: "${{!cancelled()}}"
+
+    # Only this publishing job is given write scopes, including the attestation scopes; the workflow level is read-only.
+    # Fork pull request tokens stay read-only whatever is requested, and every attestation step is skipped when
+    # NO_PUBLISH is 'true'. Attestation steps run only in public repositories; private repositories sign their pushed
+    # images with the organisation's cosign key instead.
+    # Sort order: alphabetical, ascending, case-insensitive
+    permissions:
+      artifact-metadata: write
+      attestations: write
+      contents: write
+      id-token: write
+      packages: write
+      pull-requests: write
+      security-events: write
+
+    # A run that passes the event and fork test (a push, or an in-repo pull request marked ready
+    # for review, including a Dependabot build) builds on the configured runner, where the internal
+    # restore feeds it keeps are reachable, once define-build-version has succeeded. Every other
+    # run (a fork pull request, including one from a dependabot/ branch, an in-repo run that does
+    # not build, or a failed or cancelled define-build-version) uses ubuntu-latest, so the event and
+    # fork test here must match the one in define-build-version's runs-on.
+    # Keeping a fork pull request on ubuntu-latest is best effort, not an enforced boundary: a
+    # pull_request run uses the workflow files from the pull request's merge ref, so a fork can
+    # edit it. The enforced controls are the repository or organisation settings that require
+    # approval for fork pull request workflows and that stop self-hosted runner groups being used
+    # by public repositories or fork pull requests.
+    runs-on: >-
+      ${{needs.define-build-version.result == 'success'
+      && (github.event_name != 'pull_request'
+      || (github.event.action == 'ready_for_review'
+      && github.event.pull_request.head.repo.full_name == github.repository))
+      && (startsWith(vars.PRE_RELEASE_BUILD_ENVIRONMENT, '[')
+      && fromJSON(vars.PRE_RELEASE_BUILD_ENVIRONMENT)
+      || vars.PRE_RELEASE_BUILD_ENVIRONMENT
+      || 'ubuntu-latest')
+      || 'ubuntu-latest'}}
+
+    env:
+      DEFINE_BUILD_VERSION_RESULT: "${{needs.define-build-version.result}}"
+      # Must match IS_FORK_PR in define-build-version.
+      IS_FORK_PR: >-
+        ${{github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name != github.repository}}
+      # Fork pull requests and Dependabot builds never publish or deploy and are never passed a
+      # publish, deploy or push secret. Only fork pull requests also lose the internal restore
+      # feeds: those stay gated on IS_FORK_PR alone, because a fork can name its branch dependabot/.
+      NO_PUBLISH: >-
+        ${{(github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name != github.repository)
+        || startsWith(github.ref, 'refs/heads/dependabot/')
+        || startsWith(github.head_ref, 'dependabot/')
+        || github.actor == 'dependabot[bot]'}}
+      # Must match SKIP_BUILD in define-build-version.
+      SKIP_BUILD: >-
+        ${{github.event_name == 'pull_request'
+        && github.event.action != 'ready_for_review'
+        && github.event.pull_request.head.repo.full_name == github.repository}}
+      # Only picks the message for a skipped build: the push trigger ignores these branches.
+      RELEASE_OR_HOTFIX_HEAD: >-
+        ${{startsWith(github.head_ref, 'release/')
+        || startsWith(github.head_ref, 'hotfix/')}}
+      # Certificate of the npm cache; the registry comes only from the npm cache (vars.NPM_CACHE), which
+      # setup-build-cache puts in env.NPM_REGISTRY on a self-hosted runner with the cache in use
+      NPM_CACHE_CERT: "${{vars.NPM_CACHE_CERT}}"
+      # Nuget caching
+      USE_NUGET_CACHE: "${{vars.USE_NUGET_CACHE}}"
+      NUGET_BAGET_CACHE: ""
+      PRERELEASE_BAGET_CACHE: ""
+      RELEASE_BAGET_CACHE: ""
+
+    # Sort order: execution order
+    steps:
+      # Failing here, rather than skipping the job, stops a run with no build version satisfying
+      # the required build-pre-release check. No later step has a status check function in its
+      # if:, so none of them runs after this one fails.
+      - name: "Check Build Version Defined"
+        if: >-
+          env.DEFINE_BUILD_VERSION_RESULT != 'success'
+          || needs.define-build-version.outputs.build-version == ''
+        shell: bash
+        run: |
+          echo "::error::❌ Not building: define-build-version finished with result '$DEFINE_BUILD_VERSION_RESULT' and no build version."
+          exit 1
+
+      - name: "Built by Push"
+        if: env.SKIP_BUILD == 'true' && env.RELEASE_OR_HOTFIX_HEAD != 'true'
+        shell: bash
+        run: |
+          echo "ℹ️ Not building: the push run builds this commit."
+
+      - name: "Builds When Ready for Review"
+        if: env.SKIP_BUILD == 'true' && env.RELEASE_OR_HOTFIX_HEAD == 'true'
+        shell: bash
+        run: |
+          echo "ℹ️ Not building: no push run builds release or hotfix branches, so this pull request builds when marked ready for review."
+
+      - name: "Check Required Secrets"
+        if: env.NO_PUBLISH != 'true' && env.SKIP_BUILD != 'true'
+        shell: bash
+        run: |
+          if [ -z "$SOURCE_PUSH_TOKEN" ]; then
+            echo "::error::❌ SOURCE_PUSH_TOKEN is required but not set"
+            exit 1
+          fi
+        env:
+          SOURCE_PUSH_TOKEN: "${{secrets.SOURCE_PUSH_TOKEN}}"
+
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted' && env.SKIP_BUILD != 'true'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        if: env.SKIP_BUILD != 'true'
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+            echo "TEMP=$RUNNER_TEMP"
+            echo "TMP=$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+
+      # This job's token has write scopes and third-party actions run after checkout, so the token is
+      # never kept in the git config; nothing later in the job uses git credentials.
+      - name: "Checkout Source"
+        if: env.SKIP_BUILD != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "${{github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref}}"
+          clean: true
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: "Setup Build Cache"
+        if: env.SKIP_BUILD != 'true'
+        uses: ./.github/actions/setup-build-cache
+        with:
+          use-nuget-cache: "${{vars.USE_NUGET_CACHE}}"
+          nuget-baget-cache: "${{vars.NUGET_BAGET_CACHE}}"
+          prerelease-baget-cache: "${{vars.PRERELEASE_BAGET_CACHE}}"
+          release-baget-cache: "${{vars.RELEASE_BAGET_CACHE}}"
+          npm-cache: "${{vars.NPM_CACHE}}"
+
+      # Pull requests from forks and Dependabot builds are never passed a secret, even where the
+      # repository sends secrets to fork pull request workflows or has Dependabot secrets: every
+      # secret input below is blank for them and github-token is github.token, read-only unless the
+      # repository sends write tokens to fork pull request workflows, so they build and test with a
+      # local version and never publish. A fork pull request from a dependabot/ branch takes the
+      # fork version.
+      - name: "Build and deploy"
+        if: env.SKIP_BUILD != 'true'
+        uses: ./.github/actions/build
+        with:
+          production-build: "false"
+          publish: "${{env.NO_PUBLISH != 'true'}}"
+          build-version: "${{needs.define-build-version.outputs.build-version}}"
+          npm-content-package-wallet-password: "${{env.NO_PUBLISH != 'true' && secrets.CONTENT_PACKAGE_WALLET_PASSWORD || ''}}"
+          npm-package-store-signing-wallet: "${{env.NO_PUBLISH != 'true' && secrets.PACKAGE_STORE_SIGNING_WALLET || ''}}"
+          npm-package-store-signing-wallet-password: "${{env.NO_PUBLISH != 'true' && secrets.PACKAGE_STORE_SIGNING_WALLET_PASSWORD || ''}}"
+          # Fork code must not get the internal NPM registry or its cert, or the additional NuGet
+          # restore feeds and their caches, so a fork PR restores only from the public registry and feed.
+          npm-registry: "${{env.IS_FORK_PR != 'true' && env.NPM_REGISTRY || ''}}"
+          npm-cache-cert: "${{env.IS_FORK_PR != 'true' && env.NPM_CACHE_CERT || ''}}"
+          nuget-public-restore-feed-cache: "${{env.NUGET_BAGET_CACHE}}"
+          nuget-public-restore-feed: "${{vars.NUGET_PUBLIC_RESTORE_FEED || 'https://api.nuget.org/v3/index.json'}}"
+          nuget-additional-restore-feed-release-cache: "${{env.IS_FORK_PR != 'true' && env.RELEASE_BAGET_CACHE || ''}}"
+          nuget-additional-restore-feed-release: "${{env.IS_FORK_PR != 'true' && vars.NUGET_ADDITIONAL_RESTORE_FEED_RELEASE || ''}}"
+          nuget-additional-restore-feed-prerelease-cache: "${{env.IS_FORK_PR != 'true' && env.PRERELEASE_BAGET_CACHE || ''}}"
+          nuget-additional-restore-feed-prerelease: "${{env.IS_FORK_PR != 'true' && vars.NUGET_ADDITIONAL_RESTORE_FEED_PRERELEASE || ''}}"
+          nuget-pack: "${{vars.NUGET_PACK}}"
+          nuget-feed: "${{env.NO_PUBLISH != 'true' && secrets.NUGET_FEED || 'https://api.nuget.org/v3/index.json'}}"
+          nuget-feed-type: "${{vars.NUGET_FEED_TYPE}}"
+          nuget-username: "${{env.NO_PUBLISH != 'true' && secrets.NUGET_USER_NAME || ''}}"
+          sleet-config: "${{env.NO_PUBLISH != 'true' && secrets.SLEET_CONFIG || ''}}"
+          sleet-feed: "${{vars.PRE_RELEASE_SLEET_FEED}}"
+          project-to-publish: "${{vars.PROJECT_TO_PUBLISH}}"
+          slow-test-threshold-seconds: "${{vars.SLOW_TEST_THRESHOLD_SECONDS}}"
+          slow-test-top: "${{vars.SLOW_TEST_TOP}}"
+          docker-app-owner: "${{vars.DOCKER_APP_OWNER}}"
+          docker-app-name: "${{vars.DOCKER_APP_NAME}}"
+          build-tag: "latest"
+          cloud-formation-deploy: "${{vars.CLOUD_FORMATION_DEPLOY}}"
+          cloud-formation-stack: "${{vars.CLOUD_FORMATION_STACK}}"
+          github-token: "${{env.NO_PUBLISH == 'true' && github.token || secrets.SOURCE_PUSH_TOKEN}}"
+          aws-access-key-id: "${{env.NO_PUBLISH != 'true' && secrets.AWS_DOCKER_CONTAINER_REGISTRY_ACCESS_KEY_ID || ''}}"
+          aws-secret-access-key: "${{env.NO_PUBLISH != 'true' && secrets.AWS_DOCKER_CONTAINER_REGISTRY_SECRET_ACCESS_KEY || ''}}"
+          aws-region: "${{vars.AWS_REGION}}"
+          docker-container-registry: "${{vars.DOCKER_CONTAINER_REGISTRY_PRE_RELEASE}}"
+          aws-load-balancer-hostname: "${{vars.AWS_LOAD_BALANCER_HOSTNAME_DEV}}"
+          aws-load-balancer-priority: "${{vars.AWS_LOAD_BALANCER_PRIORITY_DEV}}"
+          api-host: "${{vars.AWS_LOAD_BALANCER_HOSTNAME_DEV}}"
+          api-prefix: "${{vars.API_PREFIX}}"
+          docker-username: "${{env.NO_PUBLISH != 'true' && secrets.DOCKER_USERNAME || ''}}"
+          docker-access-token: "${{env.NO_PUBLISH != 'true' && secrets.DOCKER_ACCESS_TOKEN || ''}}"
+          docker-image-signing-key: "${{env.NO_PUBLISH != 'true' && secrets.DOCKER_IMAGE_SIGNING_KEY || ''}}"
+          docker-image-signing-key-password: "${{env.NO_PUBLISH != 'true' && secrets.DOCKER_IMAGE_SIGNING_KEY_PASSWORD || ''}}"
+          docker-image-signing-public-key: "${{env.NO_PUBLISH != 'true' && vars.DOCKER_IMAGE_SIGNING_PUBLIC_KEY || ''}}"
+          dotnet-docker-platform: "${{vars.DOTNET_DOCKER_PLATFORM}}"
+          dotnet-container-platform: "${{vars.DOTNET_CONTAINER_PLATFORM}}"
+          sql-server: "${{vars.SQL_SERVER}}"
+          sql-db: "${{vars.SQL_DB}}"
+          sql-user: "${{vars.SQL_USER}}"
+          sql-password: "${{env.NO_PUBLISH != 'true' && secrets.SQL_PASSWORD || ''}}"
+          dotnet-tool-credfeto-changelog-cmd-version: "${{vars.DOTNET_TOOL_CREDFETO_CHANGELOG_CMD_VERSION}}"
+          dotnet-tool-credfeto-dotnet-code-analysis-overrides-cmd-version: "${{vars.DOTNET_TOOL_CREDFETO_DOTNET_CODE_ANALYSIS_OVERRIDES_CMD_VERSION}}"
+          dotnet-tool-funfair-buildcheck-version: "${{vars.DOTNET_TOOL_FUNFAIR_BUILDCHECK_VERSION}}"
+          dotnet-tool-funfair-buildversion-version: "${{vars.DOTNET_TOOL_FUNFAIR_BUILDVERSION_VERSION}}"
+          dotnet-tool-funfair-content-packager-cmd-version: "${{vars.DOTNET_TOOL_FUNFAIR_CONTENT_PACKAGER_CMD_VERSION}}"
+          dotnet-tool-funfair-content-packagesigner-cmd-version: "${{vars.DOTNET_TOOL_FUNFAIR_CONTENT_PACKAGESIGNER_CMD_VERSION}}"
+          dotnet-tool-microsoft-sqlpackage-version: "${{vars.DOTNET_TOOL_MICROSOFT_SQLPACKAGE_VERSION}}"
+          dotnet-tool-sleet-version: "${{vars.DOTNET_TOOL_SLEET_VERSION}}"
+          dotnet-tool-tsqllint-version: "${{vars.DOTNET_TOOL_TSQLLINT_VERSION}}"
+          create-release: false
+
+      - name: "Build Version"
+        if: env.SKIP_BUILD != 'true'
+        shell: bash
+        run: |
+          echo "::notice::Version: ${BUILD_VERSION//[$'\r\n']/ }"

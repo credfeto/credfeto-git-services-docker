@@ -1,0 +1,82 @@
+--- # Upload SARIF files to GitHub code scanning
+# Maintain in repo: funfair-server-template
+name: "Upload sarif files"
+description: "Uploads SARIF files (excluding test results) to GitHub code scanning"
+inputs:
+  # GENERAL
+  repo-visibility:
+    description: "Visibility of the repo"
+    required: true
+  repo-fork:
+    description: "Whether the repo is a fork or the run is a pull request from a fork ('true' or 'false'); upload failures are tolerated when true"
+    required: true
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+    # Composite actions do not enforce required inputs, and a missing or misspelt value would otherwise skip the
+    # SARIF upload silently rather than fail the build.
+    - name: "Check repo-visibility is valid"
+      uses: ./.github/actions/check-repo-visibility-valid
+      with:
+        repo-visibility: "${{inputs.repo-visibility}}"
+
+    - name: "Sarif Files to upload"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+
+          const resultsDir = path.join(process.env.GITHUB_WORKSPACE, 'results');
+
+          execFileSync('ls', ['-la'], { cwd: resultsDir, stdio: 'inherit' });
+
+          // Test project results are not uploaded to code scanning.
+          for (const name of fs.readdirSync(resultsDir)) {
+            if (!name.startsWith('.') && name.endsWith('.Tests.sarif')) {
+              fs.rmSync(path.join(resultsDir, name), { force: true });
+            }
+          }
+
+          const hasSarif = fs.readdirSync(resultsDir).some((name) => name.endsWith('.sarif'));
+          if (!hasSarif) {
+            core.info('No sarif files to upload');
+          }
+
+          core.exportVariable('SARIF_HASH', hasSarif ? 'present' : '');
+
+    - name: "Upload SARIF file for diagnostics"
+      id: sarif
+      if: inputs.repo-visibility == 'public' && env.SARIF_HASH != ''
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      continue-on-error: "${{inputs.repo-fork == 'true'}}"
+      with:
+        sarif_file: "${{github.workspace}}/results"
+        token: "${{github.token}}"
+        # Upload is fire-and-forget: nothing later in the job consumes processing results.
+        # continue-on-error above only tolerates failures on forks and pull requests from forks (read-only token).
+        wait-for-processing: false
+
+    - name: "Sarif Upload Summary"
+      if: inputs.repo-visibility == 'public' && env.SARIF_HASH != ''
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      continue-on-error: "${{inputs.repo-fork == 'true'}}"
+      env:
+        SARIF_ID: "${{steps.sarif.outputs.sarif-id}}"
+        UPLOAD_OUTCOME: "${{steps.sarif.outcome}}"
+      with:
+        # No github-token: this script makes no API calls, it only logs.
+        script: |
+          const outcome = process.env.UPLOAD_OUTCOME;
+          if (outcome !== 'success') {
+            // Only reachable when continue-on-error tolerated the failure; otherwise the job has already failed.
+            core.warning(`⚠️ Sarif upload not completed: upload step outcome was "${outcome}". `
+              + 'Failures are tolerated on forks and pull requests from forks (read-only token).');
+            return;
+          }
+
+          core.info('Sarif Upload Completed');
+          core.notice(`sarifId: ${process.env.SARIF_ID}`);

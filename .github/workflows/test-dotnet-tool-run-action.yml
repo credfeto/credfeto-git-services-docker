@@ -1,0 +1,291 @@
+--- # Tests how the dotnet-tool action passes tool-version and how the dotnet-tool-run action splits tool-arguments
+# and checks timeout-minutes, using a stub dotnet that records its arguments
+# Maintain in repo: funfair-server-template
+name: "Repo: Test dotnet-tool and dotnet-tool-run actions"
+on:
+  pull_request:
+    branches:
+      - main
+    # Sort order: alphabetical, ascending, case-insensitive
+    paths:
+      - ".github/actions/dotnet-tool-run/**"
+      - ".github/actions/dotnet-tool/**"
+      - ".github/workflows/test-dotnet-tool-run-action.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{github.workflow}}-${{github.ref}}"
+  cancel-in-progress: true
+
+# Pull requests from forks should not run on self-hosted runners, so they run every job on GitHub-hosted
+# runners instead. No job here needs a secret or write access, so they run unchanged otherwise.
+# The env context is not available to runs-on, so the fork test there is the check-runner anchor on the first job,
+# which every other job reuses as *check-runner.
+# The runs-on guard is best effort, not an enforced boundary: a pull_request run uses the workflow
+# files from the pull request's merge ref, so a fork can edit it. The enforced controls are the
+# repository or organisation settings that require approval for fork pull request workflows and
+# that stop self-hosted runner groups being used by public repositories or fork pull requests.
+jobs:
+  repo-info:
+    runs-on: &check-runner >-
+      ${{github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && 'ubuntu-latest'
+      || (startsWith(vars.CHECK_ENVIRONMENT, '[')
+      && fromJSON(vars.CHECK_ENVIRONMENT)
+      || vars.CHECK_ENVIRONMENT
+      || 'ubuntu-latest')}}
+    outputs:
+      is_template: "${{steps.visibility.outputs.is-template}}"
+    # Sort order: execution order
+    steps:
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+          } >> "$GITHUB_ENV"
+
+      - name: "Checkout Source"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "Check repo visibility"
+        id: visibility
+        uses: ./.github/actions/check-repo-visibility
+
+  test-dotnet-tool-run-action:
+    needs: [repo-info]
+    if: needs.repo-info.outputs.is_template == 'true'
+    runs-on: *check-runner
+    # Sort order: execution order
+    steps:
+      - name: "Initialise Workspace"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: sudo chown -R "$USER:$USER" "$GITHUB_WORKSPACE"
+
+      - name: "Set Active Environment"
+        shell: bash
+        run: |
+          {
+            echo "ACTIVE_RUNNER_NAME=$RUNNER_NAME"
+            echo "ACTIVE_HOSTNAME=$HOSTNAME"
+            echo "ACTIVE_USER=$USER"
+          } >> "$GITHUB_ENV"
+
+      - name: "Checkout Source"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The stub stands in for dotnet so the test needs no SDK, tool feed or installed tool: each call appends
+      # its arguments, one bracketed per line, followed by a separator line, and succeeds so the dotnet-tool
+      # action's retry loop never waits.
+      - name: "Install stub dotnet"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const stubDir = path.join(process.env.RUNNER_TEMP, 'stub-dotnet');
+            fs.mkdirSync(stubDir, { recursive: true });
+            // The stub stands in for the dotnet executable, so it is itself a shell script that records each call's arguments.
+            // Sort order: the stub script's line order
+            const stub = [
+              '#!/usr/bin/env bash',
+              'printf \'[%s]\\n\' "$@" >> "$RUNNER_TEMP/dotnet-calls.txt"',
+              'echo \'---\' >> "$RUNNER_TEMP/dotnet-calls.txt"',
+              '',
+            ].join('\n');
+            fs.writeFileSync(path.join(stubDir, 'dotnet'), stub, { mode: 0o755 });
+            fs.chmodSync(path.join(stubDir, 'dotnet'), 0o755);
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'dotnet-calls.txt'), '');
+            core.addPath(stubDir);
+
+      - name: "Omitted version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.Omitted"
+
+      - name: "Empty version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.Empty"
+          tool-version: ""
+
+      - name: "Whitespace-only version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.Blank"
+          tool-version: "  "
+
+      - name: "Latest version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.Latest"
+          tool-version: "latest"
+
+      - name: "Upper-case latest version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.LatestUpper"
+          tool-version: "LATEST"
+
+      - name: "Whitespace-padded mixed-case latest version installs the latest"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.LatestPadded"
+          tool-version: " Latest "
+
+      - name: "Pinned version installs that version"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.Pinned"
+          tool-version: "1.2.3"
+
+      - name: "Whitespace-padded pinned version installs the trimmed version"
+        uses: ./.github/actions/dotnet-tool
+        with:
+          tool-name: "Example.PinnedPadded"
+          tool-version: " 1.2.3 "
+
+      - name: "Multi-line arguments are passed one per line"
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: |
+            -f
+            CHANGELOG.md
+            --lint
+
+      - name: "Single argument without spaces is passed through"
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: "--lint"
+
+      - name: "Single argument with spaces is passed through when opted out"
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: "db folder"
+          single-argument: "true"
+
+      - name: "Padded timeout-minutes is accepted"
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: "--check-insert"
+          timeout-minutes: " 20 "
+
+      - name: "Zero timeout-minutes is rejected"
+        id: zero-timeout
+        continue-on-error: true
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: "--lint"
+          timeout-minutes: "0"
+
+      - name: "One-line multi-token arguments are rejected"
+        id: one-line
+        continue-on-error: true
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "changelog"
+          tool-arguments: "-f CHANGELOG.md --lint"
+
+      - name: "One-line multi-token arguments without an option are rejected"
+        id: one-line-plain
+        continue-on-error: true
+        uses: ./.github/actions/dotnet-tool-run
+        with:
+          working-directory: "${{github.workspace}}"
+          tool-name: "sleet"
+          tool-arguments: "push dist"
+
+      - name: "Assert arguments reached dotnet as expected"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ONE_LINE_OUTCOME: "${{steps.one-line.outcome}}"
+          ONE_LINE_PLAIN_OUTCOME: "${{steps.one-line-plain.outcome}}"
+          ZERO_TIMEOUT_OUTCOME: "${{steps.zero-timeout.outcome}}"
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            let failed = false;
+
+            // Sort order: the order the rejected steps run in
+            const rejections = [
+              { outcome: process.env.ZERO_TIMEOUT_OUTCOME, message: "timeout-minutes '0' was not rejected" },
+              { outcome: process.env.ONE_LINE_OUTCOME, message: 'One-line multi-token tool-arguments was not rejected' },
+              { outcome: process.env.ONE_LINE_PLAIN_OUTCOME, message: "One-line tool-arguments 'push dist' was not rejected" },
+            ];
+            for (const rejection of rejections.filter(r => r.outcome !== 'failure')) {
+              core.error(`❌ ${rejection.message} (outcome: ${rejection.outcome})`);
+              failed = true;
+            }
+
+            const install = (name, ...version) => [
+              'tool', 'install', '--local', name, ...version,
+              '--create-manifest-if-needed', '--ignore-failed-sources', '--verbosity', 'diag',
+            ];
+            const run = (...args) => ['tool', 'run', '--allow-roll-forward', 'changelog', ...args];
+
+            // Sort order: the order the steps under test call dotnet in
+            const expectedCalls = [
+              install('Example.Omitted'),
+              install('Example.Empty'),
+              install('Example.Blank'),
+              install('Example.Latest'),
+              install('Example.LatestUpper'),
+              install('Example.LatestPadded'),
+              install('Example.Pinned', '--version', '1.2.3'),
+              install('Example.PinnedPadded', '--version', '1.2.3'),
+              run('-f', 'CHANGELOG.md', '--lint'),
+              run('--lint'),
+              run('db folder'),
+              run('--check-insert'),
+            ];
+            const expected = expectedCalls.flatMap(call => [...call.map(arg => `[${arg}]`), '---']);
+            const actual = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'dotnet-calls.txt'), 'utf8').replace(/\n$/, '').split('\n');
+
+            const mismatch = expected.length !== actual.length || expected.some((line, index) => line !== actual[index]);
+            if (mismatch) {
+              core.info(`Expected:\n${expected.join('\n')}`);
+              core.info(`Actual:\n${actual.join('\n')}`);
+              core.error('❌ dotnet was not called with the expected arguments');
+              failed = true;
+            }
+
+            if (failed) {
+              core.setFailed('❌ The dotnet-tool and dotnet-tool-run actions did not behave as expected');
+              return;
+            }
+
+            core.info('✅ Arguments reached dotnet as expected');

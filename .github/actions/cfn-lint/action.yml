@@ -1,0 +1,68 @@
+--- # Action: Run Cloud Formation Linter
+# Maintain in repo: funfair-server-template
+name: "Run Cloud Formation Linter"
+description: >-
+  Installs pinned cfn-lint from PyPI, through cfn-lint-install, and lints a CloudFormation template. Needs Python from
+  an earlier python-install step (or a runner that has it)
+
+inputs:
+  template:
+    description: "Path to the CloudFormation template file to lint"
+    required: true
+
+runs:
+  using: composite
+  # Sort order: execution order
+  steps:
+    # Concurrent deployments can share a runner, so each run gets its own folder under the shared base folder. The paths
+    # also go to the job's environment, so the cleanup finds them even when the install fails.
+    - name: "Set cfn-lint venv path"
+      id: venv
+      shell: bash
+      run: |
+        VENV_RUN="cfn-lint/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+        {
+          echo "CFN_LINT_VENV_BASE=$RUNNER_TEMP/cfn-lint"
+          echo "CFN_LINT_VENV=$RUNNER_TEMP/$VENV_RUN"
+        } >> "$GITHUB_ENV"
+        echo "venv=$VENV_RUN" >> "$GITHUB_OUTPUT"
+
+    - name: "Install cfn-lint"
+      id: install
+      uses: ./.github/actions/cfn-lint-install
+      with:
+        venv: "${{steps.venv.outputs.venv}}"
+
+    - name: "Run Cloud Formation Linter"
+      shell: bash
+      run: |
+        "$CFN_LINT" --info --include-checks I --template "$TEMPLATE"
+      env:
+        CFN_LINT: "${{steps.install.outputs.path}}"
+        TEMPLATE: "${{inputs.template}}"
+
+    - name: "Cleanup cfn-lint virtual environment"
+      if: always()
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('node:fs');
+
+          const venv = process.env.CFN_LINT_VENV;
+          if (venv) {
+            try {
+              fs.rmSync(venv, { recursive: true, force: true });
+            } catch (error) {
+              core.warning(`⚠️ Could not remove ${venv}: ${error.message}`);
+            }
+          }
+
+          // The base folder is shared by concurrent runs on the same runner, so it is only removed once empty.
+          const venvBase = process.env.CFN_LINT_VENV_BASE;
+          if (venvBase) {
+            try {
+              fs.rmdirSync(venvBase);
+            } catch {
+              core.info(`ℹ️ Left ${venvBase} in place: not empty or already removed`);
+            }
+          }

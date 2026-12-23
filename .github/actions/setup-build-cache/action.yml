@@ -1,0 +1,86 @@
+--- # Configure NuGet and NPM cache env vars
+# Maintain in repo: funfair-server-template
+name: "Setup Build Cache"
+description: "Configures nuget/npm cache env vars"
+
+inputs:
+  use-nuget-cache:
+    description: "Whether to use nuget cache: true or false (case-insensitive), or empty to disable; any other value fails"
+    required: false
+    default: ""
+  nuget-baget-cache:
+    description: "Nuget BaGet cache URL"
+    required: false
+    default: ""
+  prerelease-baget-cache:
+    description: "Pre-release BaGet cache URL"
+    required: false
+    default: ""
+  release-baget-cache:
+    description: "Release BaGet cache URL"
+    required: false
+    default: ""
+  npm-cache:
+    description: "NPM cache registry URL"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  # Sort order: execution order
+  steps:
+    - name: "Determine cache status"
+      id: cache-status
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        USE_NUGET_CACHE_INPUT: "${{inputs.use-nuget-cache}}"
+      with:
+        script: |
+          const requested = process.env.USE_NUGET_CACHE_INPUT.toLowerCase();
+
+          // Sort order: alphabetical, ascending, case-insensitive
+          const validValues = ['', 'false', 'true'];
+          if (!validValues.includes(requested)) {
+            core.setFailed("❌ use-nuget-cache must be 'true', 'false', or empty/unset");
+            return;
+          }
+
+          // Only self-hosted runners can reach the caches.
+          const useCache = requested === 'true' && process.env.RUNNER_ENVIRONMENT === 'self-hosted' ? 'true' : 'false';
+
+          core.exportVariable('USE_NUGET_CACHE', useCache);
+          core.setOutput('use-nuget-cache', useCache);
+
+    - name: "Enable Local nuget/npm feeds if caching"
+      if: steps.cache-status.outputs.use-nuget-cache == 'true'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        NUGET_BAGET_CACHE: "${{inputs.nuget-baget-cache}}"
+        PRERELEASE_BAGET_CACHE: "${{inputs.prerelease-baget-cache}}"
+        RELEASE_BAGET_CACHE: "${{inputs.release-baget-cache}}"
+        NPM_CACHE: "${{inputs.npm-cache}}"
+      with:
+        script: |
+          // Trim before the newline check so a value saved with a trailing newline is accepted, while an embedded one is still rejected.
+          const trimmed = (name) => process.env[name].trim();
+
+          // Sort order: order the values are checked and exported in
+          const caches = [
+            { input: 'nuget-baget-cache', name: 'NUGET_BAGET_CACHE', value: process.env.NUGET_BAGET_CACHE },
+            { input: 'prerelease-baget-cache', name: 'PRERELEASE_BAGET_CACHE', value: trimmed('PRERELEASE_BAGET_CACHE') },
+            { input: 'release-baget-cache', name: 'RELEASE_BAGET_CACHE', value: trimmed('RELEASE_BAGET_CACHE') },
+            { input: 'npm-cache', name: 'NPM_REGISTRY', value: process.env.NPM_CACHE },
+          ];
+
+          const invalid = caches.find((cache) => /[\r\n]/.test(cache.value));
+          if (invalid) {
+            core.setFailed(`❌ ${invalid.input} must not contain newlines`);
+            return;
+          }
+
+          for (const cache of caches) {
+            // NPM_REGISTRY is only set when a cache is given, so npm keeps its default registry otherwise.
+            if (cache.name !== 'NPM_REGISTRY' || cache.value !== '') {
+              core.exportVariable(cache.name, cache.value);
+            }
+          }

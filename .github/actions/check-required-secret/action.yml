@@ -1,0 +1,28 @@
+--- # Fail if a required secret is not set
+# Maintain in repo: funfair-server-template
+name: "Check Required Secret"
+description: "Fails if a required secret is not set"
+
+inputs:
+  secret-name:
+    description: "Name of the secret, used in the error message"
+    required: true
+  secret-value:
+    description: "Value of the secret to check"
+    required: true
+
+runs:
+  using: composite
+  # Sort order: execution order
+  steps:
+    - name: "Check Required Secret"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        SECRET_NAME: "${{inputs.secret-name}}"
+        SECRET_VALUE: "${{inputs.secret-value}}"
+      with:
+        script: |
+          if (!process.env.SECRET_VALUE) {
+            const secretName = process.env.SECRET_NAME.replace(/[\r\n]/g, ' ');
+            core.setFailed(`❌ ${secretName} is required but not set`);
+          }

@@ -1,0 +1,422 @@
+--- # Build and deploy packages
+# Maintain in repo: funfair-server-template
+name: "Build Dotnet"
+description: "Builds and deploys the source"
+inputs:
+  # General
+  production-build:
+    description: "Whether to build a production build"
+    required: true
+
+  # NUGET
+  nuget-pack:
+    description: "Whether to pack packages with feeds"
+    required: false
+  nuget-feed:
+    description: "Nuget feed to push packages to"
+    required: false
+  nuget-feed-type:
+    description: >-
+      Which feed to publish packages to: 'NUGET' publishes to nuget-feed via Trusted Publishing
+      (nuget.org is deprecating static API keys, so no key is used), 'SLEET' publishes via Sleet,
+      empty/unset skips publishing
+    required: false
+  nuget-username:
+    description: "nuget.org username (profile name) the Trusted Publishing policy is registered against"
+    required: false
+  sleet-config:
+    description: "Sleet config file"
+    required: false
+  sleet-feed:
+    description: "Sleet feed to push packages to"
+    required: false
+  repo-visibility:
+    description: "Visibility of the repo (public or private); only a public repo attests the packages"
+    required: true
+  dotnet-docker-platform:
+    description: "Dotnet docker platform (e.g. linux-arm64)"
+    required: false
+
+  # General
+  build-version:
+    description: "Build version"
+    required: true
+
+  release:
+    description: "Is this a release build"
+    required: true
+
+  pre-release-build:
+    description: "Whether pre-release NuGet packages are allowed"
+    required: true
+
+  is-template:
+    description: "Whether the repository is a template repository ('true' or 'false')"
+    required: true
+
+  release-notes:
+    description: "Release notes"
+    required: false
+
+  build-sql:
+    description: "Whether to build SQL DB"
+    required: true
+  db-folder:
+    description: "Folder where SQL Files live"
+    required: false
+
+  # DEPLOYMENT
+  project-to-publish:
+    description: "Package (root) to deploy"
+    required: false
+
+  # TESTS
+  slow-test-threshold-seconds:
+    description: >-
+      Whole number of seconds after which a test is reported as slow (console long-running notice
+      and job summary warning); empty or not a positive whole number uses 2
+    required: false
+    default: "2"
+  slow-test-top:
+    description: >-
+      Number of slowest tests to list in the job summary; empty or not a positive whole number
+      uses 10
+    required: false
+    default: "10"
+
+  # DOTNET TOOLS (empty installs the latest version)
+  # Sort order: alphabetical, ascending, case-insensitive
+  dotnet-tool-credfeto-dotnet-code-analysis-overrides-cmd-version:
+    description: "Version of the Credfeto.DotNet.Code.Analysis.Overrides.Cmd dotnet tool to install; empty installs the latest"
+    required: false
+  dotnet-tool-funfair-buildcheck-version:
+    description: "Version of the FunFair.BuildCheck dotnet tool to install; empty installs the latest"
+    required: false
+  dotnet-tool-sleet-version:
+    description: "Version of the sleet dotnet tool to install; empty installs the latest"
+    required: false
+  dotnet-tool-tsqllint-version:
+    description: "Version of the TSQLLint dotnet tool to install; empty installs the latest"
+    required: false
+
+runs:
+  using: "composite"
+  # Sort order: execution order
+  steps:
+
+    ############################################################################################################
+    # DOTNET BUILD
+    ############################################################################################################
+
+    - name: "Dotnet: Run build check"
+      if: (!endsWith(github.repository, 'funfair-dotnet-build-check')) && inputs.is-template != 'true'
+      uses: ./.github/actions/dotnet-build-check
+      with:
+        pre-release-build: "${{inputs.pre-release-build}}"
+        dotnet-tool-funfair-buildcheck-version: "${{inputs.dotnet-tool-funfair-buildcheck-version}}"
+
+    - name: "Dotnet: Override code analysis rules"
+      if: inputs.is-template != 'true'
+      uses: ./.github/actions/dotnet-code-analysis-override
+      with:
+        release: "${{inputs.release}}"
+        dotnet-tool-credfeto-dotnet-code-analysis-overrides-cmd-version: "${{inputs.dotnet-tool-credfeto-dotnet-code-analysis-overrides-cmd-version}}"
+
+    - name: "Dotnet: Restore packages"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+          const { setTimeout: delay } = require('node:timers/promises');
+
+          const attempts = 5;
+          const delaySeconds = 30;
+
+          const restore = () => {
+            try {
+              execFileSync('dotnet', [
+                'restore',
+                '--warnaserror',
+                '-nodeReuse:False',
+                '-p:NoWarn=MSB4241',
+                '-p:SuppressNETCoreSdkPreviewMessage=true',
+              ], { cwd: path.join(process.env.GITHUB_WORKSPACE, 'src'), stdio: 'inherit' });
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          for (let attempt = 1; attempt <= attempts; attempt++) {
+            if (restore()) {
+              return;
+            }
+            const remaining = attempts - attempt;
+            if (remaining > 0) {
+              core.info(`⚠️ Restore failed, retrying in ${delaySeconds}s (${remaining} attempt(s) left)`);
+              await delay(delaySeconds * 1000);
+            }
+          }
+
+          core.setFailed(`❌ Dotnet restore failed after ${attempts} attempts`);
+
+    - name: "Dotnet: Build"
+      working-directory: "${{github.workspace}}/src"
+      shell: bash
+      run: |
+        dotnet build \
+                  --warnaserror \
+                  --no-restore \
+                  --configuration Release \
+                  "-p:ContinuousIntegrationBuild=true" \
+                  "-p:EnableSarif=True" \
+                  "-p:IsProduction=$PRODUCTION_BUILD" \
+                  "-p:NoWarn=MSB4241" \
+                  "-p:Optimize=true" \
+                  "-p:SuppressNETCoreSdkPreviewMessage=true" \
+                  "-p:Version=$BUILD_VERSION" \
+                  -nodeReuse:False
+      env:
+        ReleaseNotes: "${{inputs.release-notes}}"
+        PRODUCTION_BUILD: "${{inputs.production-build}}"
+        BUILD_VERSION: "${{inputs.build-version}}"
+
+    ## RUN TESTS
+    - name: "Dotnet: Test"
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ReleaseNotes: "${{inputs.release-notes}}"
+        PRODUCTION_BUILD: "${{inputs.production-build}}"
+        BUILD_VERSION: "${{inputs.build-version}}"
+        SLOW_TEST_THRESHOLD_SECONDS: "${{inputs.slow-test-threshold-seconds}}"
+        TEST_RESULTS_DIR: "${{runner.temp}}/test-results"
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+
+          const thresholdText = process.env.SLOW_TEST_THRESHOLD_SECONDS || '2';
+          const validThreshold = /^[1-9][0-9]{0,5}$/.test(thresholdText);
+          if (!validThreshold) {
+            core.info('⚠️ slow-test-threshold-seconds is not a positive whole number; using 2');
+          }
+          const threshold = validThreshold ? thresholdText : '2';
+          const resultsDir = process.env.TEST_RESULTS_DIR;
+
+          fs.rmSync(resultsDir, { recursive: true, force: true });
+
+          try {
+            execFileSync('dotnet', [
+              'test',
+              '--configuration', 'Release',
+              '--long-running', threshold,
+              '--filter-not-namespace', '*.Benchmark.Tests',
+              '--filter-not-namespace', '*.Benchmark.Tests.*',
+              '--filter-not-namespace', '*.Integration.Tests',
+              '--filter-not-namespace', '*.Integration.Tests.*',
+              '--parallel-algorithm', 'aggressive',
+              '--ignore-exit-code', '8',
+              '--report-github',
+              '--report-xunit-trx',
+              '--results-directory', resultsDir,
+              '-p:ContinuousIntegrationBuild=true',
+              '-p:EnableSarif=True',
+              `-p:IsProduction=${process.env.PRODUCTION_BUILD}`,
+              '-p:NoWarn=MSB4241',
+              '-p:Optimize=true',
+              '-p:SuppressNETCoreSdkPreviewMessage=true',
+              `-p:Version=${process.env.BUILD_VERSION}`,
+            ], { cwd: path.join(process.env.GITHUB_WORKSPACE, 'src'), stdio: 'inherit' });
+          } catch (error) {
+            // A kill leaves error.status null, so the signal is reported instead; a process that could not be started
+            // at all (ENOENT, EACCES) has neither, so its error code is reported
+            let outcome;
+            if (error.signal) {
+              outcome = `was stopped by signal ${error.signal}`;
+            } else if (error.status != null) {
+              outcome = `failed with exit code ${error.status}`;
+            } else {
+              outcome = `could not be started (${error.code})`;
+            }
+            core.setFailed(`❌ Dotnet test ${outcome}`);
+            return;
+          }
+
+    - name: "Dotnet: Slowest tests report"
+      if: always()
+      # Reporting only: a slow test, or a report that cannot be built, must never fail the build.
+      continue-on-error: true
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        SLOW_TEST_THRESHOLD_SECONDS: "${{inputs.slow-test-threshold-seconds}}"
+        SLOW_TEST_TOP: "${{inputs.slow-test-top}}"
+        TEST_RESULTS_DIR: "${{runner.temp}}/test-results"
+      with:
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+
+          const positiveWholeNumber = (name, value, fallback) => {
+            if (/^[1-9][0-9]{0,5}$/.test(value ?? '')) {
+              return Number(value);
+            }
+            if ((value ?? '') !== '') {
+              core.info(`⚠️ ${name} is not a positive whole number; using ${fallback}`);
+            }
+            return fallback;
+          };
+
+          const xmlEntities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+          const decodeXml = text => text.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/gi, (entity, name) => {
+            if (name[0] !== '#') {
+              return xmlEntities[name.toLowerCase()];
+            }
+            const codePoint = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+            return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+          });
+          const attributesOf = tag => Object.fromEntries(
+            [...tag.matchAll(/([\w:.-]+)="([^"]*)"/g)].map(([, name, value]) => [name, decodeXml(value)]));
+
+          // TRX durations are .NET TimeSpan values: [d.]hh:mm:ss[.fffffff]
+          const toSeconds = duration => {
+            const match = /^(?:(\d+)\.)?(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(duration ?? '');
+            return match
+              ? Number(match[1] ?? 0) * 86400 + Number(match[2]) * 3600 + Number(match[3]) * 60 + Number(match[4])
+              : null;
+          };
+
+          const singleLine = text => text.replace(/[\r\n\t]+/g, ' ');
+          const escapeMarkdown = text => singleLine(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/\|/g, '\\|')
+            .replace(/`/g, '\\`');
+
+          const projectFromStorage = (storage, fallback) => storage ? path.basename(storage).replace(/\.(dll|exe)$/i, '') : fallback;
+
+          const readResults = file => {
+            const content = fs.readFileSync(file, 'utf8');
+            const fallbackProject = path.basename(file, '.trx');
+            const projects = new Map();
+            for (const [, attributes] of content.matchAll(/<UnitTest\b([^>]*)>/g)) {
+              const unitTest = attributesOf(attributes);
+              projects.set(unitTest.id, projectFromStorage(unitTest.storage, fallbackProject));
+            }
+
+            const results = [];
+            for (const [, attributes] of content.matchAll(/<UnitTestResult\b([^>]*?)\/?>/g)) {
+              const result = attributesOf(attributes);
+              const seconds = toSeconds(result.duration);
+              if (seconds === null || result.outcome === 'NotExecuted') {
+                continue;
+              }
+              results.push({
+                name: result.testName ?? '-',
+                project: projects.get(result.testId) ?? fallbackProject,
+                seconds,
+              });
+            }
+            return results;
+          };
+
+          try {
+            const threshold = positiveWholeNumber('slow-test-threshold-seconds', process.env.SLOW_TEST_THRESHOLD_SECONDS, 2);
+            const top = positiveWholeNumber('slow-test-top', process.env.SLOW_TEST_TOP, 10);
+            const resultsDir = process.env.TEST_RESULTS_DIR;
+
+            const trxFiles = fs.existsSync(resultsDir)
+              ? fs.readdirSync(resultsDir, { recursive: true })
+                .filter(name => name.toLowerCase().endsWith('.trx'))
+                .map(name => path.join(resultsDir, name))
+                .sort()
+              : [];
+            if (trxFiles.length === 0) {
+              core.info('ℹ️ No TRX test results found; skipping the slowest tests report');
+              return;
+            }
+
+            const results = [];
+            for (const file of trxFiles) {
+              try {
+                results.push(...readResults(file));
+              } catch (e) {
+                core.info(`⚠️ Could not read test results from ${path.basename(file)}: ${e.message}`);
+              }
+            }
+
+            results.sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name));
+            const slow = results.filter(result => result.seconds > threshold);
+            const row = result => `| ${escapeMarkdown(result.name)} | ${escapeMarkdown(result.project)} | ${result.seconds.toFixed(3)} |`;
+
+            // Sort order: rendering order of the job summary, top to bottom
+            const lines = [
+              '## Slowest tests',
+              '',
+              ...(results.length === 0
+                ? ['ℹ️ No test durations recorded.']
+                : ['| Test | Project | Seconds |', '| --- | --- | ---: |', ...results.slice(0, top).map(row)]),
+              '',
+              `### Tests over ${threshold} s`,
+              '',
+              ...(slow.length === 0
+                ? [`✅ No test took longer than ${threshold} s.`]
+                : ['| Test | Project | Seconds |', '| --- | --- | ---: |', ...slow.map(row)]),
+              '',
+            ];
+            await core.summary.addRaw(lines.join('\n')).write();
+
+            for (const result of slow) {
+              core.warning(
+                singleLine(`Slow test: ${result.name} (${result.project}) took ${result.seconds.toFixed(3)} s, over the ${threshold} s threshold`),
+                { title: 'Slow test' });
+            }
+            core.info(`✅ Slowest tests report: ${results.length} test(s), ${slow.length} over ${threshold} s`);
+          } catch (e) {
+            core.warning(singleLine(`Slowest tests report could not be built: ${e.message}`));
+          }
+
+    ############################################################################################################
+    # DATABASE BUILD
+    ############################################################################################################
+    - name: "SQL: Build"
+      if: inputs.build-sql == 'true'
+      uses: ./.github/actions/sql
+      with:
+        db-folder: "${{inputs.db-folder}}"
+        dotnet-tool-tsqllint-version: "${{inputs.dotnet-tool-tsqllint-version}}"
+
+    ############################################################################################################
+    # Publish ready for deploy
+    ############################################################################################################
+
+    - name: "Dotnet: Publish Packages"
+      if: inputs.project-to-publish != ''
+      uses: ./.github/actions/dotnet-publish
+      with:
+        production-build: "${{inputs.production-build}}"
+        build-version: "${{inputs.build-version}}"
+        release: "${{inputs.release}}"
+        release-notes: "${{inputs.release-notes}}"
+        platform: "${{inputs.dotnet-docker-platform}}"
+        project-to-publish: "${{inputs.project-to-publish}}"
+
+    ############################################################################################################
+    # DOTNET PUSH TO NUGET
+    ############################################################################################################
+    - name: "Dotnet: Pack and publish nuget packages"
+      if: inputs.nuget-pack == 'true'
+      uses: ./.github/actions/nuget-publish
+      with:
+        build-version: "${{inputs.build-version}}"
+        production-build: "${{inputs.production-build}}"
+        release-notes: "${{inputs.release-notes}}"
+        nuget-feed: "${{inputs.nuget-feed}}"
+        nuget-feed-type: "${{inputs.nuget-feed-type}}"
+        nuget-username: "${{inputs.nuget-username}}"
+        sleet-config: "${{inputs.sleet-config}}"
+        sleet-feed: "${{inputs.sleet-feed}}"
+        repo-visibility: "${{inputs.repo-visibility}}"
+        dotnet-tool-sleet-version: "${{inputs.dotnet-tool-sleet-version}}"
