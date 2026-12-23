@@ -11,6 +11,8 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 ## [Unreleased]
 ### Security
 ### Added
+- Docker compose stack for workflow-mcp and github-api-proxy, with a watchtower scoped to it (#1)
+- install, update and reset scripts, the update timer and the ingress firewall for ports 3000 and 8091
 ### Fixed
 ### Changed
 ### Deprecated

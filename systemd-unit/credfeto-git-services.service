@@ -1,0 +1,12 @@
+[Unit]
+Description=Update Credfeto Git Services Repo
+Requires=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+
+WorkingDirectory=@BASEDIR@
+ExecStart=@BASEDIR@/update
