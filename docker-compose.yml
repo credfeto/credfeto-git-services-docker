@@ -1,0 +1,54 @@
+---
+services:
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: git-services-watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: always
+    labels:
+      com.centurylinklabs.watchtower.scope: git-services
+    environment:
+      WATCHTOWER_NOTIFICATIONS_HOSTNAME: git-services
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_SCOPE: git-services
+      WATCHTOWER_SCHEDULE: "${WATCHTOWER_SCHEDULE:-0 * * * * *}"
+
+  workflow-mcp:
+    container_name: workflow-mcp
+    hostname: workflow-mcp
+    image: ghcr.io/credfeto/workflow-mcp:latest
+    restart: always
+    stop_grace_period: 500s
+    stop_signal: SIGINT
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      com.centurylinklabs.watchtower.scope: git-services
+    ports:
+      - "8091:8081"
+    volumes:
+      - ./workflow-mcp/appsettings-local.json:/usr/src/app/appsettings-local.json:ro
+      - ./certs/workflow-mcp.pfx:/usr/src/app/server.pfx:ro
+
+  github-api-proxy:
+    container_name: github-api-proxy
+    hostname: github-api-proxy
+    image: ghcr.io/credfeto/github-api-proxy:latest
+    restart: always
+    stop_grace_period: 500s
+    stop_signal: SIGINT
+    labels:
+      com.centurylinklabs.watchtower.scope: git-services
+    ports:
+      - "3000:3000"
+    environment:
+      - CREDENTIALS_FILE=/proxy/credentials.json
+      - PORT=3000
+    volumes:
+      - ./proxy/credentials.json:/proxy/credentials.json:ro
