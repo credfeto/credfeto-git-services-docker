@@ -15,6 +15,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - install, update and reset scripts, the update timer and the ingress firewall for ports 3000 and 8091
 ### Fixed
 ### Changed
+- Replaced Watchtower with git-services-update.timer, an hourly ./update at UPDATE_MINUTE (#4)
 ### Deprecated
 ### Removed
 ### Deployment Changes
